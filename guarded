@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Example wrapper: runs $RUN_WRAPPED only inside a live run.sh grant, else exit 77. Copy it under any name.
+D=$(dirname "$(readlink -f "$0")")
+if [ -f "$D/config.env" ]; then set -a; . "$D/config.env"; set +a; fi
+if [ -z "${RUN_WRAPPED:-}" ]; then echo "guarded: set RUN_WRAPPED to the real program" >&2; exit 2; fi
+if ! "$D/run.sh" check; then
+  echo "guarded: REFUSED, no live thread grant. Run it as: $D/run.sh --threads N --who <you> -- $0 ..." >&2
+  exit 77
+fi
+exec "$RUN_WRAPPED" "$@"
