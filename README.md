@@ -11,6 +11,8 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
 
 - Inside a grant: `RUN_THREADS`, `OMP/OPENBLAS/MKL_NUM_THREADS=1`, `LP_NUM_THREADS` (Mesa llvmpipe) = the grant.
   When `JOBS` is set, or the command names the CI script, `JOBS` x `LP_NUM_THREADS` is kept within the grant.
+- stderr gets `run.sh: granted N threads, starting <who>` when the job starts (watch for that prefix instead of
+  polling a queued job) and `run.sh: done <who>, exit <code>` when it ends.
 - `--log` is only read, to show how long ago the job wrote to it; redirect the output yourself.
 - Exit code: the command's own (128+signal if killed); 75 gave up waiting; 2 bad request.
 - Dead jobs and waiters are dropped on the next read, so a crash or reboot leaves nothing stale.

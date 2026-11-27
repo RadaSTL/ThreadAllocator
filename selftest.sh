@@ -32,6 +32,11 @@ drain
 ok "6t started before 1t" 'awk -v a="$(cat $T/big)" -v b="$(cat $T/small)" "BEGIN{exit !(a<b)}"'
 ok "waiter printed a progress line" 'grep -q "waiting, place 2" "$T/small.err"'
 
+echo "== granted line"
+bg --threads 12 --who hold -- sleep 1.5 2>/dev/null; until_q 'd["free"]' 0
+"$R" --threads 2 --who queued -- sh -c 'echo CMD >&2; exit 3' 2>"$T/granted"; rc=$?; drain
+ok "waiting, then granted once, before the command's output, then done" '[ $rc = 3 ] && [ "$(sed "s/, place.*//" "$T/granted" | tr "\n" "|")" = "run.sh: waiting|run.sh: granted 2 threads, starting queued|CMD|run.sh: done queued, exit 3|" ]'
+
 echo "== --prio merge"
 bg --threads 12 --who hold -- sleep 2
 until_q 'd["free"]' 0

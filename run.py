@@ -323,6 +323,8 @@ def run(argv):
             said, first = time.monotonic(), False
         time.sleep(1)
 
+    print(f"run.sh: granted {n} threads, starting {o['who']}", file=sys.stderr, flush=True)  # stable prefix: callers watch for it
+
     child, pending = None, []
 
     def forward(sig, _frame):
@@ -353,7 +355,9 @@ def run(argv):
     finally:
         with ledger() as d:
             d["grants"] = [g for g in d["grants"] if g["token"] != token]
-    sys.exit(128 - code if code < 0 else code)
+    code = 128 - code if code < 0 else code
+    print(f"run.sh: done {o['who']}, exit {code}", file=sys.stderr, flush=True)
+    sys.exit(code)
 
 
 def main(argv):
