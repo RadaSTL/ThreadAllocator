@@ -16,9 +16,10 @@ q() { "$R" status --json | python3 -I -c "import json,sys; d=json.load(sys.stdin
 until_q() { for _ in $(seq 100); do [ "$(q "$1")" = "$2" ] && return 0; sleep 0.1; done; echo "  timed out: $1 != $2"; return 1; }
 bg() { "$R" "$@" & KIDS+=($!); }
 drain() { wait "${KIDS[@]}" 2>/dev/null; KIDS=(); }
+P=$(q 'd["total"]')
 
-echo "== FIFO: 12 x 1t running, then 6t, then 1t"
-for i in $(seq 12); do bg --threads 1 --who one$i -- sleep $((2 + i / 2)); done
+echo "== FIFO: $P x 1t running, then 6t, then 1t"
+for i in $(seq $P); do bg --threads 1 --who one$i -- sleep $((2 + i / 2)); done
 ok "pool full" 'until_q "d[\"free\"]" 0'
 bg --threads 6 --who big -- sh -c "date +%s.%N > $T/big; sleep 1" 2>/dev/null
 until_q 'len(d["queue"])' 1
@@ -27,7 +28,7 @@ ok "both wait, in order" 'until_q "[w[\"who\"] for w in d[\"queue\"]]" "['"'"'bi
 "$R" status > "$T/status"; cat "$T/status"
 ok "status shows running and waiting" 'grep -q "^run .*one1 " "$T/status" && grep -q "^wait#1 .*big .*6t" "$T/status" && grep -q "^wait#2 .*small" "$T/status"'
 sleep 2.5   # some one-thread jobs have ended, fewer than 6
-ok "no backfill: 1t waits while threads are free" '[ "$(q "d[\"free\"] > 0")" = True ] && [ ! -e "$T/small" ]'
+ok "no timeout, no backfill: 1t waits while threads are free" '[ "$(q "d[\"free\"] > 0")" = True ] && [ ! -e "$T/small" ]'
 drain
 ok "6t started before 1t" 'awk -v a="$(cat $T/big)" -v b="$(cat $T/small)" "BEGIN{exit !(a<b)}"'
 ok "waiter printed a progress line" 'grep -q "waiting, place 2" "$T/small.err"'
@@ -45,6 +46,20 @@ bg --threads 12 --who m1 --prio merge -- sh -c "echo m1 >> $T/order" 2>/dev/null
 bg --threads 12 --who m2 --prio merge -- sh -c "echo m2 >> $T/order" 2>/dev/null; until_q 'len(d["queue"])' 3
 drain
 ok "merge runs jump the queue, FIFO among themselves" '[ "$(tr "\n" " " < $T/order)" = "m1 m2 normal " ]'
+
+echo "== --prio high"
+: > "$T/order"
+bg --threads $P --who hold -- sleep 5; until_q 'd["free"]' 0
+i=0
+for j in N: H1:high M1:merge H2:high M2:merge; do
+  w=${j%:*}; pr=${j#*:}; i=$((i+1))
+  bg --threads $P ${pr:+--prio $pr} --who $w -- sh -c "echo $w >> $T/order" 2>/dev/null; until_q 'len(d["queue"])' $i
+done
+"$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "high marked in status, top and json" '[ "$(grep -cE "^wait#. +H. \[high\]" "$T/status")" = 2 ] && [ "$(grep -cE "^ . H. .*\[high\] " "$T/top")" = 2 ] && [ "$(q "[w[\"who\"] for w in d[\"queue\"] if w[\"high\"]]")" = "['"'"'H1'"'"', '"'"'H2'"'"']" ]'
+drain
+ok "merge, then high, then normal, FIFO in each" '[ "$(tr "\n" " " < $T/order)" = "M1 M2 H1 H2 N " ]'
+"$R" --threads 1 --who x --prio urgent -- true 2>/dev/null; ok "unknown --prio refused" '[ $? = 2 ]'
 
 echo "== dead pids"
 bg --threads 12 --who doomed -- sleep 30; sup=$!
@@ -80,16 +95,59 @@ while :; do
   sleep 0.1
 done
 bad=0; for p in "${KIDS[@]}"; do wait $p || { echo "  job pid $p exit $?"; bad=$((bad+1)); }; done; KIDS=()
-ok "granted sum never over 12 (max $max, $samples samples), all 20 ran" '[ $max -le 12 ] && [ $max -ge 8 ] && [ $bad = 0 ]'
+ok "granted sum never over $P (max $max, $samples samples), all 20 ran" '[ $max -le $P ] && [ $max -ge 8 ] && [ $bad = 0 ]'
+
+echo "== backfill"
+now() { date +%s.%N; }
+bg --threads 4 --who long -- timeout 60 sh -c "sleep 6; date +%s.%N > $T/long.end" 2>/dev/null; until_q 'len(d["grants"])' 1
+bg --threads $P --who head --prio merge -- timeout 30 sh -c "date +%s.%N > $T/head.start" 2>/dev/null; until_q 'len(d["queue"])' 1
+bg --threads 1 --who slow -- timeout 120 true 2>/dev/null; until_q 'len(d["queue"])' 2
+bg --threads 1 --who nolimit -- true 2>/dev/null; until_q 'len(d["queue"])' 3
+bg --threads 1 --who quick -- timeout 20 sleep 2 2>/dev/null
+ok "a 1t job with timeout 20 starts at once, past the others" 'until_q "[g[\"who\"] for g in d[\"grants\"] if g.get(\"bf\")]" "['"'"'quick'"'"']"'
+"$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "status and top mark it and show the head start" 'grep -q "^run .*quick \[bf\]" "$T/status" && grep -qE "^head starts within 0m5.s" "$T/status" && grep -qE "^  quick .*\[bf\] " "$T/top" && grep -qE "^QUEUE \(3\) +head starts within" "$T/top"'
+sleep 1.5
+ok "timeout 120 and no timeout both wait" '[ "$(q "[w[\"who\"] for w in d[\"queue\"]]")" = "['"'"'head'"'"', '"'"'slow'"'"', '"'"'nolimit'"'"']" ]'
+drain
+ok "head starts when the 60 s job ends (within one poll)" 'awk -v e="$(cat $T/long.end)" -v h="$(cat $T/head.start)" "BEGIN{exit !(h>=e && h-e<2.5)}"'
+# the worst case: both run until their timeout kills them
+bg --threads 4 --who long -- timeout -k 1 5 sleep 60 2>/dev/null; until_q 'len(d["grants"])' 1; t0=$(now)
+bg --threads $P --who head -- sh -c "date +%s.%N > $T/head.start" 2>/dev/null; until_q 'len(d["queue"])' 1
+bg --threads 1 --who edge -- timeout 3 sleep 60 2>/dev/null; sleep 5; drain 2>/dev/null
+ok "jobs killed at their limits: head within its worst case" 'awk -v a="$t0" -v h="$(cat $T/head.start)" "BEGIN{exit !(h-a<7.5)}"'
+# candidates take threads in FIFO order: P-4 free, so P-5 and 1 fit together, 2 in between does not
+bg --threads $P --who hold -- sleep 4; until_q 'd["free"]' 0
+bg --threads 4 --who long -- timeout 60 sleep 5 2>/dev/null; until_q 'len(d["queue"])' 1
+bg --threads $P --who head -- true 2>/dev/null; until_q 'len(d["queue"])' 2
+bg --threads $((P - 5)) --who a -- timeout 20 sleep 2 2>/dev/null; until_q 'len(d["queue"])' 3
+bg --threads 2 --who b -- timeout 20 sleep 1 2>/dev/null; until_q 'len(d["queue"])' 4
+bg --threads 1 --who c -- timeout 20 sleep 2 2>/dev/null
+ok "backfill counts earlier candidates: a and c start, b waits" 'until_q "sorted(g[\"who\"] for g in d[\"grants\"])" "['"'"'a'"'"', '"'"'c'"'"', '"'"'long'"'"']"'
+drain
+bg --threads 4 --who unlimited -- sleep 3; until_q 'len(d["grants"])' 1
+bg --threads $P --who head -- true 2>/dev/null; until_q 'len(d["queue"])' 1
+bg --threads 1 --who quick -- timeout 1 true 2>/dev/null; sleep 1.5
+ok "a running job without a timeout: unknown head start, nothing backfills" '[ "$(q "(len(d[\"queue\"]), d[\"shadow\"])")" = "(2, None)" ] && "$R" status | grep -q "^head start unknown"'
+drain
+ok "timeout parsing" 'python3 -I - "$H/run.py" <<"PY"
+import sys
+exec(open(sys.argv[1]).read().replace("\nmain(sys.argv[1:])", ""), g := {"__file__": sys.argv[1]})
+cases = {"timeout 60 x": 60, "timeout -k 10 6m x": 370, "nice -n 10 timeout 1h x": 3600, "timeout --kill-after=5s -s INT 90s x": 95,
+         "timeout -k5 --preserve-status 10 x": 15, "/usr/bin/timeout 2m x": 120, "x": None, "timeout 0 x": None, "timeout 1d x": None,
+         "timeout --foreground 60 x": None, "nice -n 10 x": None, "bash -c timeout": None, "timeout": None, "timeout -k x 5 y": None}
+bad = {c: g["budget"](c.split()) for c, want in cases.items() if g["budget"](c.split()) != want}
+sys.exit(f"{bad}" if bad else 0)
+PY'
 
 echo "== exit codes, refusals, env"
 "$R" --threads 1 --who x -- sh -c 'exit 7'; ok "exit code passes through" '[ $? = 7 ]'
 "$R" --threads 1 --who x -- sh -c 'kill -9 $$'; ok "killed command gives 137" '[ $? = 137 ]'
-"$R" --threads 1 --who x -- /no/such/cmd 2>/dev/null; ok "missing command gives 127, grant freed" '[ $? = 127 ] && [ "$(q "d[\"free\"]")" = 12 ]'
-"$R" --threads 13 --who x -- true 2>/dev/null; ok "over the pool refuses at once" '[ $? = 2 ]'
+"$R" --threads 1 --who x -- /no/such/cmd 2>/dev/null; ok "missing command gives 127, grant freed" '[ $? = 127 ] && [ "$(q "d[\"free\"]")" = $P ]'
+"$R" --threads $((P + 1)) --who x -- true 2>/dev/null; ok "over the pool refuses at once" '[ $? = 2 ]'
 "$R" --threads 0 --who x -- true 2>/dev/null; ok "0 threads refused" '[ $? = 2 ]'
 "$R" --threads 1 -- true 2>/dev/null; ok "--who required" '[ $? = 2 ]'
-bg --threads 12 --who hold -- sleep 3; until_q 'd["free"]' 0
+bg --threads $P --who hold -- sleep 3; until_q 'd["free"]' 0
 RUN_WAIT_MAX=1 "$R" --threads 1 --who x -- true 2>/dev/null; ok "gives up with 75, leaves the queue" '[ $? = 75 ] && [ "$(q "len(d[\"queue\"])")" = 0 ]'
 drain
 "$R" --threads 1 --who x -- "$R" --threads 1 --who y -- true 2>/dev/null; ok "nested run.sh refused" '[ $? = 2 ]'
@@ -103,12 +161,20 @@ ok "env, JOBS over N is cut" '[ "$(JOBS=8 split 2)" = "2 1 1 1 1 2" ]'
 ok "env, a caller own LP_NUM_THREADS wins" '[ "$(LP_NUM_THREADS=16 split 6)" = "6 1 1 1 16 3" ]'
 # a gate script that starts a ci: the ci, two levels down, must see a split that fits the grant
 printf '#!/bin/sh\necho $((JOBS * LP_NUM_THREADS))\n' > "$T/run_tests.sh"; printf '#!/bin/sh\n%s/run_tests.sh\n' "$T" > "$T/gate.sh"; chmod +x "$T/run_tests.sh" "$T/gate.sh"
-over=0; for n in $(seq 12); do p=$("$R" --threads $n --who x -- "$T/gate.sh" 2>/dev/null); [ "$p" -ge 1 ] && [ "$p" -le $n ] || over=$((over + 1)); done
+over=0; for n in $(seq $P); do p=$("$R" --threads $n --who x -- "$T/gate.sh" 2>/dev/null); [ "$p" -ge 1 ] && [ "$p" -le $n ] || over=$((over + 1)); done
 ok "ci inside a gate script: JOBS x LP <= N for every N" '[ $over = 0 ]'
 echo hi > "$T/job.log"
 bg --threads 1 --who logger --log "$T/job.log" -- sleep 2; until_q 'len(d["grants"])' 1
 ok "status shows log age" '"$R" status | grep -q "logger .*log 0m0.s ago"'
 drain
+
+echo "== --threads all"
+bg --threads 1 --who hold -- sleep 2; until_q 'len(d["grants"])' 1
+"$R" --threads all --who whole -- sh -c 'echo $RUN_THREADS $JOBS $LP_NUM_THREADS' >"$T/all.out" 2>"$T/all.err" & a=$!; KIDS+=($a)
+until_q 'len(d["queue"])' 1
+ok "all waits while one thread is taken, asks for the pool" '[ ! -s "$T/all.out" ] && [ "$(q "(d[\"queue\"][0][\"threads\"], d[\"free\"])")" = "($P, $((P - 1)))" ]'
+wait $a; rc=$?; drain
+ok "all is granted the pool, env split to match" '[ $rc = 0 ] && [ "$(cat $T/all.out)" = "$P 4 $((P / 4))" ] && grep -q "^run.sh: granted $P threads, starting whole" "$T/all.err"'
 
 echo "== hang watchdog"
 H1=$T/hang.log; : > "$H1"
@@ -120,9 +186,9 @@ wait $p; rc=$?; KIDS=()
 gone() { local f; for f in p1 p2 p3; do s=$(awk '{print $3}' /proc/$(cat "$T/$f")/stat 2>/dev/null); [ -z "$s" ] || [ "$s" = Z ] || return 1; done; }
 ok "hung job: exit 124, says so" '[ $rc = 124 ] && grep -q "^run.sh: HUNG stuck after 0m0.s silent$" "$T/hung.err"'
 ok "child, own-group grandchild and TERM-ignorer all gone" 'gone'
-ok "grant freed, event kept and shown" '[ "$(q "(d[\"free\"], d[\"hung\"][-1][\"who\"])")" = "(12, '"'"'stuck'"'"')" ] && "$R" status | grep -q "^  stuck .*ago, silent" && "$R" top --once 2>/dev/null | grep -q "^HUNG (last 1)"'
+ok "grant freed, event kept and shown" '[ "$(q "(d[\"free\"], d[\"hung\"][-1][\"who\"])")" = "($P, '"'"'stuck'"'"')" ] && "$R" status | grep -q "^  stuck .*ago, silent" && "$R" top --once 2>/dev/null | grep -q "^HUNG (last 1)"'
 touch -d '1 hour ago' "$T/q.log"
-bg --threads 12 --who hold -- sleep 4; until_q 'd["free"]' 0
+bg --threads $P --who hold -- sleep 4; until_q 'd["free"]' 0
 "$R" --threads 1 --who queued --log "$T/q.log" --hang 2s -- sleep 1 2>/dev/null; rc=$?; drain
 ok "queue time and an old log do not count" '[ $rc = 0 ]'
 : > "$T/live.log"
@@ -139,6 +205,12 @@ ok "default is 6m with --log, off without" '[ "$(q "d[\"grants\"][0][\"hang\"]")
 "$R" --threads 1 --who x --log "$T/never" --hang soon -- true 2>/dev/null; ok "bad --hang refused" '[ $? = 2 ]'
 for i in $(seq 10); do "$R" --threads 1 --who many$i --log "$T/never" --hang 0.2s -- sleep 5 2>/dev/null; done
 ok "only the last 10 hang events are kept" '[ "$(q "(len(d[\"hung\"]), d[\"hung\"][-1][\"who\"])")" = "(10, '"'"'many10'"'"')" ]'
+
+rec() { printf '{"who":"%s","at":%s,"silent":360,"cmd":["x"],"log":null}' $1 $(($(date +%s) - $2)); }
+echo "[$(rec ancient 90000),$(rec gone 601),$(rec fresh 598)]" > "$RUN_DIR/hung.json"   # 598: the reads take a moment
+ok "a hang older than 10 min is not shown, a younger one is" '[ "$(q "[h[\"who\"] for h in d[\"hung\"]]")" = "['"'"'fresh'"'"']" ] && "$R" status > "$T/status" && "$R" top --once > "$T/top" 2>/dev/null && grep -q "^HUNG (last 1)" "$T/status" "$T/top" && ! grep -qE "^  (gone|ancient) " "$T/status" "$T/top"'
+"$R" --threads 1 --who newhang --log "$T/never" --hang 0.2s -- sleep 5 2>/dev/null
+ok "a new record prunes day-old ones, keeps the rest as history" '[ "$(python3 -I -c "import json,sys; print([h[\"who\"] for h in json.load(open(sys.argv[1]))])" "$RUN_DIR/hung.json")" = "['"'"'gone'"'"', '"'"'fresh'"'"', '"'"'newhang'"'"']" ]'
 
 echo "== top"
 mkdir "$T/bin"; printf '#!/bin/sh\necho x >> %s/gh.calls\necho %s\n' "$T" "'[{\"number\":7,\"headRefOid\":\"abcdef0123456789\",\"title\":\"A title\\u001b[2J\"}]'" > "$T/bin/gh"; chmod +x "$T/bin/gh"

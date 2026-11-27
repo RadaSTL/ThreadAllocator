@@ -1,6 +1,8 @@
 """Thread allocator behind run.sh: one FIFO queue over a pool of threads, kept in a flock'd JSON ledger. No server.
 
-  run.sh --threads N --who <session id or row> [--log <file|dir>] [--hang <dur>] [--prio merge] -- <cmd...>
+  run.sh --threads N|all --who <session id or row> [--log <file|dir>] [--hang <dur>] [--prio merge|high] -- <cmd...>
+      all = the whole pool. Queue order: merge, then high, then the rest.
+      FIFO; a later job may start early only if its `timeout` ends it before the first waiter could start (README).
       With --log, a job whose log (dir: newest file in it) is silent for --hang (default 6m; 90s, 15m, 1h; 0 = off)
       is killed with all its processes, exit 124. Time in the queue doesn't count.
   run.sh status [--json]
@@ -31,6 +33,7 @@ SCRIPT_DIRS = setting("RUN_SCRIPT_DIRS")  # regex: Python scripts whose path mat
 GROUP = setting("RUN_GROUP")          # `top` sums the threads of grants whose --who starts with this
 STALE = 600  # s without a log write before `top` turns a row red
 HANG = "6m"  # default --hang when --log is given
+SHOWN = 600  # s a hang event stays in `status` and `top`; hung.json keeps a day
 
 
 def proc_start(pid):
@@ -76,6 +79,69 @@ def ledger():
 
 def used(d):
     return sum(g["threads"] for g in d["grants"])
+
+
+def budget(cmd):
+    """Seconds the command can run at worst, from a leading `timeout` (also after `nice -n X`); None if there is none."""
+    if cmd[:2] == ["nice", "-n"]:
+        cmd = cmd[3:]
+    if not cmd or os.path.basename(cmd[0]) != "timeout":
+        return None
+    args, grace = iter(cmd[1:]), 0
+    for a in args:
+        if a in ("-k", "--kill-after"):
+            grace = duration(next(args, ""))
+        elif a.startswith("--kill-after="):
+            grace = duration(a.split("=", 1)[1])
+        elif a.startswith("-k"):
+            grace = duration(a[2:])
+        elif a in ("-s", "--signal"):
+            next(args, "")
+        elif not (a.startswith(("-s", "--signal=")) or a in ("--preserve-status", "-v", "--verbose")):
+            limit = duration(a)  # None for --foreground (children survive it) and anything else unknown
+            return limit + grace if limit and grace is not None else None  # timeout 0 = no limit
+    return None
+
+
+def shadow(d, need, size, now):
+    """When the running grants will, at worst, have freed `need` threads; None if that can't be known."""
+    free = size - used(d)
+    ends = []
+    for g in d["grants"]:
+        b = budget(g["cmd"])
+        ends.append((g["since"] + b if b else float("inf"), g["threads"]))
+    for end, n in sorted(ends):
+        free += n
+        if free >= need:
+            return None if end == float("inf") else max(end, now)  # overdue: now, so nothing backfills
+    return None
+
+
+def startable(d, size, now):
+    """Waiters that may start now: the head if it fits; else, in FIFO order, those that fit beside each other
+    and are sure to end before the head's shadow time (EASY backfill: only the head is protected)."""
+    q = d["queue"]
+    free = size - used(d)
+    if not q or q[0]["threads"] <= free:
+        return q[:1]
+    at, picked = shadow(d, q[0]["threads"], size, now), []
+    for w in q[1:]:
+        b = budget(w["cmd"])
+        if at is not None and b and w["threads"] <= free and now + b <= at:
+            picked.append(w)
+            free -= w["threads"]
+    return picked
+
+
+def head_note(d, size, now):
+    """For `status` and `top`: how long a blocked head can still wait; None if it isn't blocked."""
+    q = d["queue"]
+    if not q or q[0]["threads"] <= size - used(d):
+        return None
+    at = shadow(d, q[0]["threads"], size, now)
+    if at is None:
+        return "head start unknown, no backfill"
+    return f"head starts within {age(at - now)}"
 
 
 def live_grant(d):
@@ -131,8 +197,12 @@ def hung_events():
         return []
 
 
+def recent_hangs(now):
+    return [h for h in hung_events() if now - h["at"] <= SHOWN]
+
+
 def hung_rows(now):
-    events = hung_events()
+    events = recent_hangs(now)
     rows = [(f"HUNG (last {len(events[-5:])})", False)] if events else []
     for h in reversed(events[-5:]):
         rows.append((f"  {h['who'][:16]:16} {age(now - h['at'])} ago, silent {age(h['silent'])}  {' '.join(h['cmd'])}", True))
@@ -190,8 +260,9 @@ def wait_watched(child, entry, start):
 
 def record_hang(entry, silent):
     with ledger():  # the lock
-        events = hung_events() + [{"who": entry["who"], "at": time.time(), "silent": silent,
-                                   "cmd": entry["cmd"], "log": entry["log"]}]
+        now = time.time()
+        events = [h for h in hung_events() if now - h["at"] <= 86400]
+        events.append({"who": entry["who"], "at": now, "silent": silent, "cmd": entry["cmd"], "log": entry["log"]})
         tmp = DIR / "hung.tmp"
         tmp.write_text(json.dumps(events[-10:], indent=1))
         os.replace(tmp, DIR / "hung.json")
@@ -201,11 +272,17 @@ def status(as_json):
     with ledger() as d:
         pass
     now = time.time()
-    free = POOL - used(d)
+    size = POOL
+    free = size - used(d)
     if as_json:
-        print(json.dumps({"free": free, "total": POOL, **d, "outside": outside(d), "hung": hung_events()}))
+        q = d["queue"]
+        at = shadow(d, q[0]["threads"], size, now) if head_note(d, size, now) else None
+        print(json.dumps({"free": free, "total": size, **d, "shadow": at, "outside": outside(d), "hung": recent_hangs(now)}))
         return
-    print(f"threads free {free}/{POOL}; {len(d['grants'])} running, {len(d['queue'])} waiting")
+    print(f"threads free {free}/{size}; {len(d['grants'])} running, {len(d['queue'])} waiting")
+    note = head_note(d, size, now)
+    if note:
+        print(note)
     rows = [("run", g) for g in d["grants"]] + [(f"wait#{i}", w) for i, w in enumerate(d["queue"], 1)]
     for state, e in rows:
         text, s = log_age(e, now)
@@ -214,7 +291,7 @@ def status(as_json):
             log += f"  hang in {time_to_hang(e, now)}"
         cmd = " ".join(e["cmd"]).replace("\n", " ")
         cmd = cmd if len(cmd) <= 70 else cmd[:67] + "..."
-        prio = " [merge]" if e["merge"] else ""
+        prio = (" [merge]" if e["merge"] else "") + (" [high]" if e.get("high") else "") + (" [bf]" if e.get("bf") else "")
         print(clean(f"{state:7} {e['who']}{prio}  {e['threads']}t  pid {e['pids'][-1][0]}  {age(now - e['since'])}  {log}  {cmd}"))
     for text, red in hung_rows(now) + outside_rows(outside(d)):
         text = clean(text)[:150]
@@ -311,11 +388,13 @@ def frame(prs, width, height):
         # a log that was never written counts from the start of the job
         stale = bool(g["log"]) and (now - g["since"] if s is None else s) > STALE
         rows.append((f"{'!' if stale else ' '} {g['who'][:16]:16} {g['threads']:>2} {age(now - g['since']):>7} "
-                     f"{text:>9} {time_to_hang(g, now):>6}  {' '.join(g['cmd'])}", stale))
-    rows.append((f"QUEUE ({len(d['queue'])})", False))
+                     f"{text:>9} {time_to_hang(g, now):>6}  {'[high] ' if g.get('high') else ''}{'[bf] ' if g.get('bf') else ''}{' '.join(g['cmd'])}", stale))
+    note = head_note(d, POOL, now)
+    rows.append((f"QUEUE ({len(d['queue'])})" + (f"   {note}" if note else ""), False))
     for i, w in enumerate(d["queue"], 1):
         who = w["who"][:16] + ("*" if w["merge"] else "")
-        rows.append((f"{i:>2} {who:17}{w['threads']:>2} {age(now - w['since']):>7}  {' '.join(w['cmd'])}", False))
+        rows.append((f"{i:>2} {who:17}{w['threads']:>2} {age(now - w['since']):>7}  "
+                     f"{'[high] ' if w.get('high') else ''}{' '.join(w['cmd'])}", False))
     rows += hung_rows(now) + outside_rows(outside(d))
     foot = [("OPEN PRs", False)] + [(p, False) for p in prs]
     room = height - len(foot)
@@ -366,17 +445,18 @@ def parse(argv):
     cmd = argv[1:]
     if not cmd or not o["who"] or not o["threads"]:
         die(f"need --threads, --who and -- <cmd>\n{__doc__}")
-    if not o["threads"].isdigit() or not 1 <= int(o["threads"]) <= POOL:
-        die(f"--threads must be 1..{POOL}, got {o['threads']}")
-    if o["prio"] not in (None, "merge"):
-        die("--prio takes only 'merge'")
+    size, everything = POOL, o["threads"] == "all"
+    if not everything and not (o["threads"].isdigit() and 1 <= int(o["threads"]) <= size):
+        die(f"--threads must be 1..{size} or all, got {o['threads']}")
+    if o["prio"] not in (None, "merge", "high"):
+        die("--prio takes only 'merge' or 'high'")
     hang = duration(o["hang"] or (HANG if o["log"] else "0"))
     if hang is None:
         die(f"--hang takes 0, or a time like 90s, 15m or 1h, not {o['hang']!r}")
     if hang and not o["log"]:
         die("--hang needs --log: it watches that file or folder")
     o["hang"] = hang
-    return int(o["threads"]), o, cmd
+    return None if everything else int(o["threads"]), o, cmd  # None: the whole pool
 
 
 def child_env(n, token):
@@ -393,7 +473,8 @@ def child_env(n, token):
 
 
 def run(argv):
-    n, o, cmd = parse(argv)
+    asked, o, cmd = parse(argv)
+    n = asked or POOL
     try:
         wait_max = float(os.environ.get("RUN_WAIT_MAX", 3600))
     except ValueError:
@@ -402,13 +483,15 @@ def run(argv):
     env = child_env(n, token)
     me = [os.getpid(), proc_start(os.getpid())]
     entry = {"token": token, "who": o["who"], "threads": n, "pids": [me], "since": time.time(), "cmd": cmd,
-             "log": o["log"] and os.path.abspath(o["log"]), "hang": o["hang"], "merge": o["prio"] == "merge"}
+             "log": o["log"] and os.path.abspath(o["log"]), "hang": o["hang"], "merge": o["prio"] == "merge",
+             "high": o["prio"] == "high"}
     with ledger() as d:
         if live_grant(d):  # waiting here while holding threads can deadlock the queue
             die("already inside a grant; run the command directly, or ask for all its threads in the outer run.sh")
         q = d["queue"]
-        # merge goes to the front, behind merges already waiting
-        q.insert(sum(w["merge"] for w in q) if entry["merge"] else len(q), entry)
+        # merges first, then highs, then the rest; FIFO within each (entries from older code have no "high")
+        ahead = sum(w["merge"] or (entry["high"] and w.get("high", False)) for w in q)
+        q.insert(ahead if entry["merge"] or entry["high"] else len(q), entry)
 
     t0 = said = time.monotonic()
     first = True
@@ -417,10 +500,10 @@ def run(argv):
             place = next((i for i, w in enumerate(d["queue"]) if w["token"] == token), None)
             if place is None:
                 die("my queue entry vanished (ledger removed?)", 75)
-            # strict FIFO, never backfill: only the head may start
-            if place == 0 and POOL - used(d) >= n:
-                granted = time.time()  # the hang clock starts here
-                d["grants"].append(dict(d["queue"].pop(0), since=granted))
+            now = time.time()
+            if any(w["token"] == token for w in startable(d, POOL, now)):
+                granted = now  # the hang and timeout clocks start here
+                d["grants"].append(dict(d["queue"].pop(place), since=granted, **({"bf": True} if place else {})))
                 break
             free = POOL - used(d)
             gave_up = time.monotonic() - t0 >= wait_max

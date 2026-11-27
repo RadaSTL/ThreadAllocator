@@ -1,11 +1,12 @@
 # ThreadAllocator
 
 One queue for the CPU-heavy jobs that several people or agents start on one machine. Each job asks for a number of
-threads, waits its turn (strict first in, first out, no backfill), runs, and frees them. No server: a command-line
+threads, waits its turn (first in, first out, with safe backfill), runs, and frees them. No server: a command-line
 tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9+, standard library only.
 
     ./run.sh --threads 4 --who build-1 --log build.log -- make test > build.log 2>&1
-    ./run.sh --threads 8 --who release --prio merge -- ./release.sh     # goes to the front of the queue
+    ./run.sh --threads all --who release --prio merge -- ./release.sh   # the whole pool, front of the queue
+    ./run.sh --threads 2 --who urgent --prio high -- timeout 600 ./check.sh   # behind merges, ahead of the rest
     ./run.sh status [--json]
     ./run.sh top                                                        # live view, q quits
 
@@ -22,6 +23,23 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
 - Dead jobs and waiters are dropped on the next read, so a crash or reboot leaves nothing stale.
 - `run.sh` inside a grant is refused (it could deadlock the queue).
 - `guarded` is an example wrapper: it runs `RUN_WRAPPED` only inside a grant, else exit 77.
+
+## Who starts next
+
+First come, first served within three groups: `--prio merge`, then `--prio high` (shown `[high]`), then the rest.
+While the first waiter doesn't fit, a later one may start early ("backfill", marked `[bf]`) only if it fits the free
+threads **and** its time limit ends it before the first waiter could start anyway. The limit is read from a command
+that starts with `timeout [-k K] N` (or `nice -n X timeout …`):
+
+- Start every job with `timeout`. Without one a job is never backfilled, and while it runs it can stop others from
+  being backfilled (the first waiter's start time is then unknown).
+- Only the first waiter is protected; the others get no reservation.
+- A limit hidden inside `bash -c` or a script is not seen, nor one with `--foreground` or a `d` suffix.
+- Without `-k`, a command that ignores TERM can overrun its limit and delay the first waiter.
+- `status` and `top` show how long the first waiter can still wait.
+
+A job killed as hung is listed in `status` and `top` for 10 minutes; `hung.json` in the ledger folder keeps the
+last 10 for a day.
 
 ## Settings
 
