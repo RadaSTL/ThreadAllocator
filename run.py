@@ -1,13 +1,15 @@
 """Thread allocator behind run.sh: one FIFO queue over a pool of threads, kept in a flock'd JSON ledger. No server.
 
-  run.sh --threads N --who <session id or row> [--log <file>] [--prio merge] -- <cmd...>
+  run.sh --threads N --who <session id or row> [--log <file|dir>] [--hang <dur>] [--prio merge] -- <cmd...>
+      With --log, a job whose log (dir: newest file in it) is silent for --hang (default 6m; 90s, 15m, 1h; 0 = off)
+      is killed with all its processes, exit 124. Time in the queue doesn't count.
   run.sh status [--json]
   run.sh top [--once]     live read-only view, q quits
   run.sh check            exit 0 if $RUN_GRANT names a live grant (the `guarded` wrapper asks this)
 
 Settings are environment variables (or config.env beside this file), see README.md.
 
-Exit: the command's own code (128+signal if it was killed); 75 gave up waiting; 2 bad request; 77 `check` found no grant.
+Exit: the command's own code (128+signal if it was killed); 75 gave up waiting; 124 killed as hung; 2 bad request; 77 `check` found no grant.
 """
 import contextlib, fcntl, json, os, re, secrets, select, shutil, signal, subprocess, sys, termios, time, tty
 from pathlib import Path
@@ -28,6 +30,7 @@ USER_DIR = setting("RUN_USER_DIR")    # that program running under here is the u
 SCRIPT_DIRS = setting("RUN_SCRIPT_DIRS")  # regex: Python scripts whose path matches need a grant
 GROUP = setting("RUN_GROUP")          # `top` sums the threads of grants whose --who starts with this
 STALE = 600  # s without a log write before `top` turns a row red
+HANG = "6m"  # default --hang when --log is given
 
 
 def proc_start(pid):
@@ -90,28 +93,130 @@ def age(seconds):
     return f"{s // 3600}h{s // 60 % 60:02}m" if s >= 3600 else f"{s // 60}m{s % 60:02}s"
 
 
+def duration(text):
+    """Seconds from "90", "90s", "6m" or "1h"; None if it is none of these."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", text)
+    return float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[m[2]] if m else None
+
+
+def newest(path):
+    """Last write to a log file, or to anything under a log dir; None if there is nothing there."""
+    try:
+        latest = os.stat(path).st_mtime
+    except OSError:
+        return None
+    for root, dirs, files in os.walk(path):  # yields nothing for a file
+        for name in dirs + files:
+            with contextlib.suppress(OSError):
+                latest = max(latest, os.lstat(os.path.join(root, name)).st_mtime)
+    return latest
+
+
+def silence(e, now):
+    """Seconds the job has been silent, counted from its grant at the earliest."""
+    return now - max(e["since"], newest(e["log"]) or 0)
+
+
+def time_to_hang(g, now):
+    if not g.get("hang"):  # off, no log, or a job started before hang checks existed
+        return "-"
+    return age(g["hang"] - silence(g, now))
+
+
+def hung_events():
+    # a file of its own: run.sh processes started by older code expect only grants and waiters in the ledger
+    try:
+        return json.loads((DIR / "hung.json").read_text())
+    except (OSError, ValueError):
+        return []
+
+
+def hung_rows(now):
+    events = hung_events()
+    rows = [(f"HUNG (last {len(events[-5:])})", False)] if events else []
+    for h in reversed(events[-5:]):
+        rows.append((f"  {h['who'][:16]:16} {age(now - h['at'])} ago, silent {age(h['silent'])}  {' '.join(h['cmd'])}", True))
+    return rows
+
+
+def members(leader, token):
+    """The job's processes: everything in its session (any process group, so inner `timeout`s too) or carrying its grant."""
+    mark, found = f"RUN_GRANT={token}".encode(), []
+    for p in Path("/proc").glob("[0-9]*"):
+        pid = int(p.name)
+        try:
+            f = (p / "stat").read_text().rsplit(")", 1)[1].split()
+            if f[0] in "ZX" or pid == os.getpid():
+                continue
+            if int(f[3]) == leader or mark in (p / "environ").read_bytes().split(b"\0"):
+                found.append(pid)
+        except OSError:  # gone, or not ours to read
+            continue
+    return found
+
+
+def kill_job(child, token):
+    """TERM the whole job, KILL what is left after 10 s."""
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        end = time.monotonic() + grace
+        for pid in members(child.pid, token):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+        while time.monotonic() < end:
+            child.poll()
+            if not members(child.pid, token):
+                return
+            time.sleep(0.2)
+
+
+def wait_watched(child, entry, start):
+    """Wait for the command. Returns (its code, None), or (124, silent seconds) after killing it as hung."""
+    if not entry["hang"]:
+        return child.wait(), None
+    g = dict(entry, since=start)
+    while True:
+        silent = silence(g, time.time())
+        if silent >= g["hang"]:
+            if child.poll() is not None:
+                return child.returncode, None
+            kill_job(child, g["token"])
+            child.wait()
+            return 124, silent
+        try:
+            return child.wait(timeout=max(0.2, min(60, g["hang"] - silent))), None
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def record_hang(entry, silent):
+    with ledger():  # the lock
+        events = hung_events() + [{"who": entry["who"], "at": time.time(), "silent": silent,
+                                   "cmd": entry["cmd"], "log": entry["log"]}]
+        tmp = DIR / "hung.tmp"
+        tmp.write_text(json.dumps(events[-10:], indent=1))
+        os.replace(tmp, DIR / "hung.json")
+
+
 def status(as_json):
     with ledger() as d:
         pass
     now = time.time()
     free = POOL - used(d)
     if as_json:
-        print(json.dumps({"free": free, "total": POOL, **d, "outside": outside(d)}))
+        print(json.dumps({"free": free, "total": POOL, **d, "outside": outside(d), "hung": hung_events()}))
         return
     print(f"threads free {free}/{POOL}; {len(d['grants'])} running, {len(d['queue'])} waiting")
     rows = [("run", g) for g in d["grants"]] + [(f"wait#{i}", w) for i, w in enumerate(d["queue"], 1)]
     for state, e in rows:
-        log = "no log"
-        if e["log"]:
-            try:
-                log = f"log {age(now - os.stat(e['log']).st_mtime)} ago"
-            except OSError:
-                log = "log not written"
+        text, s = log_age(e, now)
+        log = "no log" if not e["log"] else "log not written" if s is None else f"log {text} ago"
+        if state == "run" and e.get("hang"):
+            log += f"  hang in {time_to_hang(e, now)}"
         cmd = " ".join(e["cmd"]).replace("\n", " ")
         cmd = cmd if len(cmd) <= 70 else cmd[:67] + "..."
         prio = " [merge]" if e["merge"] else ""
         print(clean(f"{state:7} {e['who']}{prio}  {e['threads']}t  pid {e['pids'][-1][0]}  {age(now - e['since'])}  {log}  {cmd}"))
-    for text, red in outside_rows(outside(d)):
+    for text, red in hung_rows(now) + outside_rows(outside(d)):
         text = clean(text)[:150]
         print(red_text(text) if red and sys.stdout.isatty() else text)
 
@@ -120,11 +225,10 @@ def log_age(e, now):
     """(text, seconds since the log was last written; None if there is no log file)"""
     if not e["log"]:
         return "no log", None
-    try:
-        s = now - os.stat(e["log"]).st_mtime
-    except OSError:
+    latest = newest(e["log"])
+    if latest is None:
         return "unwritten", None
-    return age(s), s
+    return age(now - latest), now - latest
 
 
 def clean(text):
@@ -201,18 +305,18 @@ def frame(prs, width, height):
     load = " ".join(f"{x:.1f}" for x in os.getloadavg())
     rows = [(f"threads {used(d)}/{POOL} in use   load {load}" + (f"   {GROUP} {group}" if GROUP else ""), False),
             (f"RUNNING ({len(d['grants'])})", False),
-            (f"  {'who':16} {'t':>2} {'elapsed':>7} {'log':>9}  command", False)]
+            (f"  {'who':16} {'t':>2} {'elapsed':>7} {'log':>9} {'hang':>6}  command", False)]
     for g in d["grants"]:
         text, s = log_age(g, now)
         # a log that was never written counts from the start of the job
         stale = bool(g["log"]) and (now - g["since"] if s is None else s) > STALE
         rows.append((f"{'!' if stale else ' '} {g['who'][:16]:16} {g['threads']:>2} {age(now - g['since']):>7} "
-                     f"{text:>9}  {' '.join(g['cmd'])}", stale))
+                     f"{text:>9} {time_to_hang(g, now):>6}  {' '.join(g['cmd'])}", stale))
     rows.append((f"QUEUE ({len(d['queue'])})", False))
     for i, w in enumerate(d["queue"], 1):
         who = w["who"][:16] + ("*" if w["merge"] else "")
         rows.append((f"{i:>2} {who:17}{w['threads']:>2} {age(now - w['since']):>7}  {' '.join(w['cmd'])}", False))
-    rows += outside_rows(outside(d))
+    rows += hung_rows(now) + outside_rows(outside(d))
     foot = [("OPEN PRs", False)] + [(p, False) for p in prs]
     room = height - len(foot)
     if len(rows) > room > 1:
@@ -253,7 +357,7 @@ def top(once):
 
 
 def parse(argv):
-    o = {"threads": None, "who": None, "log": None, "prio": None}
+    o = {"threads": None, "who": None, "log": None, "hang": None, "prio": None}
     while argv and argv[0] != "--":
         k = argv.pop(0)
         if not k.startswith("--") or k[2:] not in o or not argv:
@@ -266,6 +370,12 @@ def parse(argv):
         die(f"--threads must be 1..{POOL}, got {o['threads']}")
     if o["prio"] not in (None, "merge"):
         die("--prio takes only 'merge'")
+    hang = duration(o["hang"] or (HANG if o["log"] else "0"))
+    if hang is None:
+        die(f"--hang takes 0, or a time like 90s, 15m or 1h, not {o['hang']!r}")
+    if hang and not o["log"]:
+        die("--hang needs --log: it watches that file or folder")
+    o["hang"] = hang
     return int(o["threads"]), o, cmd
 
 
@@ -292,7 +402,7 @@ def run(argv):
     env = child_env(n, token)
     me = [os.getpid(), proc_start(os.getpid())]
     entry = {"token": token, "who": o["who"], "threads": n, "pids": [me], "since": time.time(), "cmd": cmd,
-             "log": o["log"] and os.path.abspath(o["log"]), "merge": o["prio"] == "merge"}
+             "log": o["log"] and os.path.abspath(o["log"]), "hang": o["hang"], "merge": o["prio"] == "merge"}
     with ledger() as d:
         if live_grant(d):  # waiting here while holding threads can deadlock the queue
             die("already inside a grant; run the command directly, or ask for all its threads in the outer run.sh")
@@ -309,7 +419,8 @@ def run(argv):
                 die("my queue entry vanished (ledger removed?)", 75)
             # strict FIFO, never backfill: only the head may start
             if place == 0 and POOL - used(d) >= n:
-                d["grants"].append(dict(d["queue"].pop(0), since=time.time()))
+                granted = time.time()  # the hang clock starts here
+                d["grants"].append(dict(d["queue"].pop(0), since=granted))
                 break
             free = POOL - used(d)
             gave_up = time.monotonic() - t0 >= wait_max
@@ -331,14 +442,14 @@ def run(argv):
             pending.append(sig)
         else:
             with contextlib.suppress(ProcessLookupError):
-                child.send_signal(sig)
+                os.killpg(child.pid, sig)  # the command leads its own group
 
-    code = 127
+    code, silent = 127, None
     try:
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, forward)
         try:
-            child = subprocess.Popen(cmd, env=env, close_fds=False)
+            child = subprocess.Popen(cmd, env=env, close_fds=False, start_new_session=True)
         except OSError as e:
             print(f"run.sh: cannot run {cmd[0]}: {e.strerror}", file=sys.stderr)
             code = 126 if isinstance(e, PermissionError) else 127
@@ -350,11 +461,14 @@ def run(argv):
                         g["pids"].append([child.pid, start])
             for s in pending:
                 forward(s, None)
-            code = child.wait()
+            code, silent = wait_watched(child, entry, granted)
     finally:
         with ledger() as d:
             d["grants"] = [g for g in d["grants"] if g["token"] != token]
     code = 128 - code if code < 0 else code
+    if silent is not None:
+        record_hang(entry, silent)
+        print(f"run.sh: HUNG {o['who']} after {age(silent)} silent", file=sys.stderr, flush=True)
     print(f"run.sh: done {o['who']}, exit {code}", file=sys.stderr, flush=True)
     sys.exit(code)
 

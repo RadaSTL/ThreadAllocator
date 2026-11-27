@@ -110,6 +110,36 @@ bg --threads 1 --who logger --log "$T/job.log" -- sleep 2; until_q 'len(d["grant
 ok "status shows log age" '"$R" status | grep -q "logger .*log 0m0.s ago"'
 drain
 
+echo "== hang watchdog"
+H1=$T/hang.log; : > "$H1"
+# a child, a grandchild in a process group of its own (as under `timeout`), and one that ignores TERM
+"$R" --threads 3 --who stuck --log "$H1" --hang 2s -- sh -c "echo \$\$ > $T/p1; timeout 60 sh -c 'echo \$\$ > $T/p2; exec sleep 60' & sh -c 'trap \"\" TERM; echo \$\$ > $T/p3; exec sleep 60' & wait" 2>"$T/hung.err" & p=$!; KIDS+=($p)
+until_q 'len(d["grants"])' 1; sleep 0.3; "$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "status and top show time to hang" 'grep -qE "^run .*stuck .*hang in 0m0[0-2]s" "$T/status" && grep -qE "^  stuck .* 0m0[0-2]s  sh -c" "$T/top"'
+wait $p; rc=$?; KIDS=()
+gone() { local f; for f in p1 p2 p3; do s=$(awk '{print $3}' /proc/$(cat "$T/$f")/stat 2>/dev/null); [ -z "$s" ] || [ "$s" = Z ] || return 1; done; }
+ok "hung job: exit 124, says so" '[ $rc = 124 ] && grep -q "^run.sh: HUNG stuck after 0m0.s silent$" "$T/hung.err"'
+ok "child, own-group grandchild and TERM-ignorer all gone" 'gone'
+ok "grant freed, event kept and shown" '[ "$(q "(d[\"free\"], d[\"hung\"][-1][\"who\"])")" = "(12, '"'"'stuck'"'"')" ] && "$R" status | grep -q "^  stuck .*ago, silent" && "$R" top --once 2>/dev/null | grep -q "^HUNG (last 1)"'
+touch -d '1 hour ago' "$T/q.log"
+bg --threads 12 --who hold -- sleep 4; until_q 'd["free"]' 0
+"$R" --threads 1 --who queued --log "$T/q.log" --hang 2s -- sleep 1 2>/dev/null; rc=$?; drain
+ok "queue time and an old log do not count" '[ $rc = 0 ]'
+: > "$T/live.log"
+"$R" --threads 1 --who chatty --log "$T/live.log" --hang 2s -- sh -c "for i in 1 2 3 4 5 6 7 8; do echo .; sleep 0.5; done >> $T/live.log; exit 6" 2>"$T/live.err"; rc=$?
+ok "writing job runs past --hang and exits untouched" '[ $rc = 6 ] && ! grep -q HUNG "$T/live.err"'
+mkdir -p "$T/dir/sub"
+"$R" --threads 1 --who dirjob --log "$T/dir" --hang 2s -- sh -c "for i in 1 2 3 4 5 6 7 8; do echo . >> $T/dir/sub/x.log; sleep 0.5; done" 2>/dev/null; ok "dir mode: a write deep inside keeps it alive" '[ $? = 0 ]'
+"$R" --threads 1 --who dirquiet --log "$T/dir" --hang 1s -- sleep 30 2>/dev/null; ok "dir mode: a silent dir is hung" '[ $? = 124 ]'
+"$R" --threads 1 --who nofile --log "$T/never" --hang 1s -- sleep 30 2>/dev/null; ok "a log never written is hung" '[ $? = 124 ]'
+"$R" --threads 1 --who off --log "$T/never" --hang 0 -- sleep 2 2>/dev/null; ok "--hang 0 is off" '[ $? = 0 ]'
+bg --threads 1 --who dflt --log "$T/never" -- sleep 2; until_q 'len(d["grants"])' 1
+ok "default is 6m with --log, off without" '[ "$(q "d[\"grants\"][0][\"hang\"]")" = 360.0 ]'; drain
+"$R" --threads 1 --who x --hang 5m -- true 2>/dev/null; ok "--hang without --log refused" '[ $? = 2 ]'
+"$R" --threads 1 --who x --log "$T/never" --hang soon -- true 2>/dev/null; ok "bad --hang refused" '[ $? = 2 ]'
+for i in $(seq 10); do "$R" --threads 1 --who many$i --log "$T/never" --hang 0.2s -- sleep 5 2>/dev/null; done
+ok "only the last 10 hang events are kept" '[ "$(q "(len(d[\"hung\"]), d[\"hung\"][-1][\"who\"])")" = "(10, '"'"'many10'"'"')" ]'
+
 echo "== top"
 mkdir "$T/bin"; printf '#!/bin/sh\necho x >> %s/gh.calls\necho %s\n' "$T" "'[{\"number\":7,\"headRefOid\":\"abcdef0123456789\",\"title\":\"A title\\u001b[2J\"}]'" > "$T/bin/gh"; chmod +x "$T/bin/gh"
 touch -d '20 minutes ago' "$T/old.log"; echo > "$T/new.log"

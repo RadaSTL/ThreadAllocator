@@ -13,8 +13,12 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
   never over the grant) and `LP_NUM_THREADS` (Mesa llvmpipe) = grant / `JOBS`. A `LP_NUM_THREADS` you set yourself wins.
 - stderr gets `run.sh: granted N threads, starting <who>` when the job starts (watch for that prefix instead of
   polling a queued job) and `run.sh: done <who>, exit <code>` when it ends.
-- `--log` is only read, to show how long ago the job wrote to it; redirect the output yourself.
-- Exit code: the command's own (128+signal if killed); 75 gave up waiting; 2 bad request.
+- **Hang watchdog:** with `--log <file|dir>`, a job whose log (or newest file under the folder) is silent for `--hang`
+  (default `6m`; `90s`, `15m`, `1h`; `0` = off) is killed with all its processes, TERM then KILL after 10 s, and
+  exits 124. Time in the queue doesn't count. `status` and `top` show the time left and the last hang events.
+  run.sh only reads the log; redirect the output yourself.
+- The command runs in a session of its own (so it can be killed as a whole): it has no controlling terminal.
+- Exit code: the command's own (128+signal if killed); 75 gave up waiting; 124 killed as hung; 2 bad request.
 - Dead jobs and waiters are dropped on the next read, so a crash or reboot leaves nothing stale.
 - `run.sh` inside a grant is refused (it could deadlock the queue).
 - `guarded` is an example wrapper: it runs `RUN_WRAPPED` only inside a grant, else exit 77.
