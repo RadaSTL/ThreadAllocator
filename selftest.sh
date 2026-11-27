@@ -193,6 +193,19 @@ bg --threads $P --who head -- true 2>/dev/null; until_q 'len(d["queue"])' 1
 bg --threads 1 --who quick -- timeout 1 true 2>/dev/null; sleep 1.5
 ok "a running job without a timeout: unknown head start, nothing backfills" '[ "$(q "(len(d[\"queue\"]), d[\"shadow\"])")" = "(2, None)" ] && "$R" status | grep -q "^head start unknown"'
 drain
+# all but one thread taken, the 4t job ends first, the head wants 4, so 1 thread stays spare
+bg --threads 4 --who short4 -- timeout 246 sh -c "sleep 5; date +%s.%N > $T/s.end" 2>/dev/null; until_q 'len(d["grants"])' 1
+bg --threads $((P - 5)) --who other -- timeout 600 sleep 9 2>/dev/null; until_q 'len(d["grants"])' 2
+rm -f "$T/head.start"
+bg --threads 4 --who head -- sh -c "date +%s.%N > $T/head.start; sleep 1" 2>/dev/null; until_q 'len(d["queue"])' 1
+bg --threads 1 --who nolimit -- true 2>/dev/null; until_q 'len(d["queue"])' 2
+for w in w1 w2 w3; do bg --threads 1 --who $w -- timeout 300 sleep 7 2>/dev/null; sleep 0.3; done; sleep 1
+ok "exactly one long 1t job takes the spare thread, the first with a limit" '[ "$(q "[(g[\"who\"], g[\"bf\"]) for g in d[\"grants\"] if g.get(\"bf\")]")" = "[('"'"'w1'"'"', '"'"'+'"'"')]" ] && [ "$(q "[w[\"who\"] for w in d[\"queue\"]]")" = "['"'"'head'"'"', '"'"'nolimit'"'"', '"'"'w2'"'"', '"'"'w3'"'"']" ]'
+"$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "status and top mark it [bf+]" 'grep -q "^run .*w1 \[bf+\]" "$T/status" && grep -qE "^  w1 .*\[bf\+\] " "$T/top"'
+until_q '"head" in [g["who"] for g in d["grants"]]' True
+ok "the head starts when the 4t job ends, the spare-thread job still running" '[ "$(q "\"w1\" in [g[\"who\"] for g in d[\"grants\"]]")" = True ] && awk -v e="$(cat $T/s.end)" -v h="$(cat $T/head.start)" "BEGIN{exit !(h>=e && h-e<2.5)}"'
+drain
 ok "timeout parsing" 'python3 -I - "$H/run.py" <<"PY"
 import sys
 exec(open(sys.argv[1]).read().replace("\nmain(sys.argv[1:])", ""), g := {"__file__": sys.argv[1]})

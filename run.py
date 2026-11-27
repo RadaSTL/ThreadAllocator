@@ -2,7 +2,7 @@
 
   run.sh --threads N|all --who <session id or row> [--log <file|dir>] [--hang <dur>] [--prio merge|high] -- <cmd...>
       all = the whole pool. Queue order: merge, then high, then the rest. high only for a --who on the prio list.
-      FIFO; a later job may start early only if its `timeout` ends it before the first waiter could start (README).
+      FIFO; a later job with a `timeout` may start early if it can't delay the first waiter's latest start (README).
       With --log, a job whose log (dir: newest file in it) is silent for --hang (default 6m; 90s, 15m, 1h; 0 = off)
       is killed with all its processes, exit 124. Time in the queue doesn't count.
   run.sh prio add <who> (--until-merged <PR> | --for <dur>) --why <text>
@@ -115,7 +115,7 @@ def budget(cmd):
 
 
 def shadow(d, need, size, now):
-    """When the running grants will, at worst, have freed `need` threads; None if that can't be known."""
+    """(when the running grants will, at worst, have freed `need` threads, threads spare then); None if unknown."""
     free = size - used(d)
     ends = []
     for g in d["grants"]:
@@ -124,23 +124,37 @@ def shadow(d, need, size, now):
     for end, n in sorted(ends):
         free += n
         if free >= need:
-            return None if end == float("inf") else max(end, now)  # overdue: now, so nothing backfills
+            if end == float("inf"):
+                return None
+            spare = size - used(d) + sum(m for e, m in ends if e <= end) - need  # ties free together
+            return max(end, now), spare  # overdue: now, so nothing backfills by its time limit
     return None
 
 
 def startable(d, size, now):
-    """Waiters that may start now: the head if it fits; else, in FIFO order, those that fit beside each other
-    and are sure to end before the head's shadow time (EASY backfill: only the head is protected)."""
+    """(waiter, mark) of those that may start now: the head if it fits; else, in FIFO order, those with a `timeout`
+    that fit beside each other and (mark True) are sure to end before the head's shadow time, or (mark "+") need only
+    threads that stay spare once the head starts. EASY backfill: only the head is protected."""
     q = d["queue"]
     free = size - used(d)
     if not q or q[0]["threads"] <= free:
-        return q[:1]
-    at, picked = shadow(d, q[0]["threads"], size, now), []
+        return [(w, False) for w in q[:1]]
+    ahead, picked = shadow(d, q[0]["threads"], size, now), []
+    if ahead is None:
+        return picked
+    at, spare = ahead
     for w in q[1:]:
-        b = budget(w["cmd"])
-        if at is not None and b and w["threads"] <= free and now + b <= at:
-            picked.append(w)
-            free -= w["threads"]
+        b, n = budget(w["cmd"]), w["threads"]
+        if not b or n > free:
+            continue
+        if now + b <= at:
+            picked.append((w, True))
+        elif n <= spare:
+            picked.append((w, "+"))
+            spare -= n
+        else:
+            continue
+        free -= n
     return picked
 
 
@@ -149,10 +163,14 @@ def head_note(d, size, now):
     q = d["queue"]
     if not q or q[0]["threads"] <= size - used(d):
         return None
-    at = shadow(d, q[0]["threads"], size, now)
-    if at is None:
+    ahead = shadow(d, q[0]["threads"], size, now)
+    if ahead is None:
         return "head start unknown, no backfill"
-    return f"head starts within {age(at - now)}"
+    return f"head starts within {age(ahead[0] - now)}"
+
+
+def bf_mark(g):
+    return "" if not g.get("bf") else "[bf+]" if g["bf"] == "+" else "[bf]"
 
 
 def live_grant(d):
@@ -288,7 +306,8 @@ def status(as_json):
     free = size - used(d)
     if as_json:
         q = d["queue"]
-        at = shadow(d, q[0]["threads"], size, now) if head_note(d, size, now) else None
+        ahead = shadow(d, q[0]["threads"], size, now) if head_note(d, size, now) else None
+        at = ahead and ahead[0]
         print(json.dumps({"free": free, "total": size, **d, "shadow": at, "outside": outside(d), "hung": recent_hangs(now),
                           "prio": {"tampered": tampered, "entries": entries}}))
         return
@@ -304,7 +323,7 @@ def status(as_json):
             log += f"  hang in {time_to_hang(e, now)}"
         cmd = " ".join(e["cmd"]).replace("\n", " ")
         cmd = cmd if len(cmd) <= 70 else cmd[:67] + "..."
-        prio = (" [merge]" if e["merge"] else "") + (" [high]" if e.get("high") else "") + (" [bf]" if e.get("bf") else "")
+        prio = (" [merge]" if e["merge"] else "") + (" [high]" if e.get("high") else "") + (f" {bf_mark(e)}" if e.get("bf") else "")
         print(clean(f"{state:7} {e['who']}{prio}  {e['threads']}t  pid {e['pids'][-1][0]}  {age(now - e['since'])}  {log}  {cmd}"))
     for text, red in prio_rows(entries, tampered, now) + hung_rows(now) + outside_rows(outside(d)):
         text = clean(text)[:150]
@@ -402,7 +421,7 @@ def frame(prs, width, height):
         # a log that was never written counts from the start of the job
         stale = bool(g["log"]) and (now - g["since"] if s is None else s) > STALE
         rows.append((f"{'!' if stale else ' '} {g['who'][:16]:16} {g['threads']:>2} {age(now - g['since']):>7} "
-                     f"{text:>9} {time_to_hang(g, now):>6}  {'[high] ' if g.get('high') else ''}{'[bf] ' if g.get('bf') else ''}{' '.join(g['cmd'])}", stale))
+                     f"{text:>9} {time_to_hang(g, now):>6}  {'[high] ' if g.get('high') else ''}{bf_mark(g) + ' ' if g.get('bf') else ''}{' '.join(g['cmd'])}", stale))
     note = head_note(d, POOL, now)
     rows.append((f"QUEUE ({len(d['queue'])})" + (f"   {note}" if note else ""), False))
     for i, w in enumerate(d["queue"], 1):
@@ -679,9 +698,10 @@ def run(argv):
             if place is None:
                 die("my queue entry vanished (ledger removed?)", 75)
             now = time.time()
-            if any(w["token"] == token for w in startable(d, POOL, now)):
+            mark = next((m for w, m in startable(d, POOL, now) if w["token"] == token), None)
+            if mark is not None:
                 granted = now  # the hang and timeout clocks start here
-                d["grants"].append(dict(d["queue"].pop(place), since=granted, **({"bf": True} if place else {})))
+                d["grants"].append(dict(d["queue"].pop(place), since=granted, **({"bf": mark} if mark else {})))
                 break
             free = POOL - used(d)
             gave_up = time.monotonic() - t0 >= wait_max

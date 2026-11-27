@@ -29,13 +29,19 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
 
 First come, first served within three groups: `--prio merge`, then `--prio high` (shown `[high]`), then the rest.
 `--prio high` is refused (exit 2) unless the `--who` is on the prio list (below).
-While the first waiter doesn't fit, a later one may start early ("backfill", marked `[bf]`) only if it fits the free
-threads **and** its time limit ends it before the first waiter could start anyway. The limit is read from a command
-that starts with `timeout [-k K] N` (or `nice -n X timeout …`):
+While the first waiter doesn't fit, a later one may start early ("backfill") if it has a time limit, fits the free
+threads, **and** either
+
+- `[bf]`: that limit ends it before the first waiter's latest start, or
+- `[bf+]`: it needs only threads that stay spare after the first waiter starts then (any limit, however long).
+
+The limit is read from a command that starts with `timeout [-k K] N` (or `nice -n X timeout …`):
 
 - Start every job with `timeout`. Without one a job is never backfilled, and while it runs it can stop others from
   being backfilled (the first waiter's start time is then unknown).
 - Only the first waiter is protected; the others get no reservation.
+- The promise is the time shown, not earlier: if some other job ends early, a backfilled one may still hold threads
+  the first waiter could have used.
 - A limit hidden inside `bash -c` or a script is not seen, nor one with `--foreground` or a `d` suffix.
 - Without `-k`, a command that ignores TERM can overrun its limit and delay the first waiter.
 - `status` and `top` show how long the first waiter can still wait.
