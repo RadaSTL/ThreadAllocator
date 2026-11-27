@@ -27,7 +27,6 @@ WRAPPED = os.path.basename(setting("RUN_WRAPPED"))  # file name of the guarded p
 USER_DIR = setting("RUN_USER_DIR")    # that program running under here is the user's own
 SCRIPT_DIRS = setting("RUN_SCRIPT_DIRS")  # regex: Python scripts whose path matches need a grant
 GROUP = setting("RUN_GROUP")          # `top` sums the threads of grants whose --who starts with this
-CI_MATCH = setting("RUN_CI_MATCH", "run_tests.sh")
 STALE = 600  # s without a log write before `top` turns a row red
 
 
@@ -270,16 +269,16 @@ def parse(argv):
     return int(o["threads"]), o, cmd
 
 
-def child_env(n, token, cmd):
-    env = dict(os.environ, RUN_GRANT=token, RUN_THREADS=str(n), LP_NUM_THREADS=str(n),
+def child_env(n, token):
+    env = dict(os.environ, RUN_GRANT=token, RUN_THREADS=str(n),
                OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    # a ci runs JOBS programs at once, so the grant is split: JOBS x LP_NUM_THREADS <= n
-    if "JOBS" in env or any(CI_MATCH in a for a in cmd):
-        jobs = env.get("JOBS", str(min(4, n)))
-        if not jobs.isdigit() or int(jobs) < 1:
-            die(f"JOBS must be a positive number, got {jobs!r}")
-        jobs = min(int(jobs), n)
-        env.update(JOBS=str(jobs), LP_NUM_THREADS=str(n // jobs))
+    # always split, whatever the command: any script may start a parallel ci, which runs JOBS programs at once
+    jobs = env.get("JOBS") or str(min(4, max(1, n // 2)))
+    if not jobs.isdigit() or int(jobs) < 1:
+        die(f"JOBS must be a positive number, got {jobs!r}")
+    jobs = min(int(jobs), n)
+    env["JOBS"] = str(jobs)
+    env.setdefault("LP_NUM_THREADS", str(n // jobs))  # the caller's own value wins
     return env
 
 
@@ -290,7 +289,7 @@ def run(argv):
     except ValueError:
         die("RUN_WAIT_MAX must be a number of seconds")
     token = secrets.token_hex(8)
-    env = child_env(n, token, cmd)
+    env = child_env(n, token)
     me = [os.getpid(), proc_start(os.getpid())]
     entry = {"token": token, "who": o["who"], "threads": n, "pids": [me], "since": time.time(), "cmd": cmd,
              "log": o["log"] and os.path.abspath(o["log"]), "merge": o["prio"] == "merge"}

@@ -4,7 +4,7 @@
 set -u
 H=$(dirname "$(readlink -f "$0")"); R=$H/run.sh
 T=$(mktemp -d "${TMPDIR:-/tmp}/runner-selftest.XXXXXX")
-export RUN_DIR=$T/ledger RUN_POOL=12 RUN_GROUP=team RUN_REPO=example/example RUN_CI_MATCH=run_tests.sh
+export RUN_DIR=$T/ledger RUN_POOL=12 RUN_GROUP=team RUN_REPO=example/example
 export RUN_SCRIPT_DIRS=/watched/ RUN_USER_DIR=$T/mine RUN_WRAPPED=$T/bin2/toolbin
 unset RUN_GRANT RUN_THREADS JOBS LP_NUM_THREADS RUN_WAIT_MAX
 KIDS=()
@@ -94,10 +94,17 @@ RUN_WAIT_MAX=1 "$R" --threads 1 --who x -- true 2>/dev/null; ok "gives up with 7
 drain
 "$R" --threads 1 --who x -- "$R" --threads 1 --who y -- true 2>/dev/null; ok "nested run.sh refused" '[ $? = 2 ]'
 show='echo $RUN_THREADS $OMP_NUM_THREADS $OPENBLAS_NUM_THREADS $MKL_NUM_THREADS $LP_NUM_THREADS ${JOBS:--}'
-ok "env, plain job" '[ "$(LP_NUM_THREADS=16 "$R" --threads 6 --who x -- sh -c "$show")" = "6 1 1 1 6 -" ]'
-ok "env, ci with JOBS" '[ "$(JOBS=3 "$R" --threads 12 --who x -- sh -c "$show")" = "12 1 1 1 4 3" ]'
-ok "env, JOBS over N is cut" '[ "$(JOBS=8 "$R" --threads 2 --who x -- sh -c "$show")" = "2 1 1 1 1 2" ]'
-ok "env, run_tests.sh gets JOBS 4" '[ "$("$R" --threads 8 --who x -- sh -c "$show" run_tests.sh)" = "8 1 1 1 2 4" ]'
+split() { "$R" --threads $1 --who x -- sh -c "$show" 2>/dev/null; }
+ok "env, 4t: 2 jobs x 2" '[ "$(split 4)" = "4 1 1 1 2 2" ]'
+ok "env, 12t: 4 jobs x 3" '[ "$(split 12)" = "12 1 1 1 3 4" ]'
+ok "env, 1t, 2t, 8t" '[ "$(split 1)|$(split 2)|$(split 8)" = "1 1 1 1 1 1|2 1 1 1 2 1|8 1 1 1 2 4" ]'
+ok "env, caller JOBS=3" '[ "$(JOBS=3 split 12)" = "12 1 1 1 4 3" ]'
+ok "env, JOBS over N is cut" '[ "$(JOBS=8 split 2)" = "2 1 1 1 1 2" ]'
+ok "env, a caller own LP_NUM_THREADS wins" '[ "$(LP_NUM_THREADS=16 split 6)" = "6 1 1 1 16 3" ]'
+# a gate script that starts a ci: the ci, two levels down, must see a split that fits the grant
+printf '#!/bin/sh\necho $((JOBS * LP_NUM_THREADS))\n' > "$T/run_tests.sh"; printf '#!/bin/sh\n%s/run_tests.sh\n' "$T" > "$T/gate.sh"; chmod +x "$T/run_tests.sh" "$T/gate.sh"
+over=0; for n in $(seq 12); do p=$("$R" --threads $n --who x -- "$T/gate.sh" 2>/dev/null); [ "$p" -ge 1 ] && [ "$p" -le $n ] || over=$((over + 1)); done
+ok "ci inside a gate script: JOBS x LP <= N for every N" '[ $over = 0 ]'
 echo hi > "$T/job.log"
 bg --threads 1 --who logger --log "$T/job.log" -- sleep 2; until_q 'len(d["grants"])' 1
 ok "status shows log age" '"$R" status | grep -q "logger .*log 0m0.s ago"'

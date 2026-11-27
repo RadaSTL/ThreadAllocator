@@ -9,8 +9,8 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
     ./run.sh status [--json]
     ./run.sh top                                                        # live view, q quits
 
-- Inside a grant: `RUN_THREADS`, `OMP/OPENBLAS/MKL_NUM_THREADS=1`, `LP_NUM_THREADS` (Mesa llvmpipe) = the grant.
-  When `JOBS` is set, or the command names the CI script, `JOBS` x `LP_NUM_THREADS` is kept within the grant.
+- Inside a grant: `RUN_THREADS`, `OMP/OPENBLAS/MKL_NUM_THREADS=1`, `JOBS` (default min(4, grant / 2), at least 1,
+  never over the grant) and `LP_NUM_THREADS` (Mesa llvmpipe) = grant / `JOBS`. A `LP_NUM_THREADS` you set yourself wins.
 - stderr gets `run.sh: granted N threads, starting <who>` when the job starts (watch for that prefix instead of
   polling a queued job) and `run.sh: done <who>, exit <code>` when it ends.
 - `--log` is only read, to show how long ago the job wrote to it; redirect the output yourself.
@@ -32,7 +32,6 @@ must use the same `RUN_POOL` and `RUN_DIR`.
 | `RUN_WRAPPED` | none | full path of the program `guarded` runs; `top`/`status` list copies running without a grant |
 | `RUN_USER_DIR` | none | copies running under this folder are shown as your own, not as bypasses |
 | `RUN_SCRIPT_DIRS` | none | regex; Python scripts with a matching path are listed too when they run without a grant |
-| `RUN_CI_MATCH` | `run_tests.sh` | a command naming this is a parallel CI run |
 | `RUN_GROUP` | none | `top` also sums the threads of jobs whose `--who` starts with this |
 | `RUN_REPO` | none | `owner/name`; `top` lists its open pull requests through `gh` |
 
