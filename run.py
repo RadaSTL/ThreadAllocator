@@ -1,10 +1,14 @@
 """Thread allocator behind run.sh: one FIFO queue over a pool of threads, kept in a flock'd JSON ledger. No server.
 
   run.sh --threads N|all --who <session id or row> [--log <file|dir>] [--hang <dur>] [--prio merge|high] -- <cmd...>
-      all = the whole pool. Queue order: merge, then high, then the rest.
+      all = the whole pool. Queue order: merge, then high, then the rest. high only for a --who on the prio list.
       FIFO; a later job may start early only if its `timeout` ends it before the first waiter could start (README).
       With --log, a job whose log (dir: newest file in it) is silent for --hang (default 6m; 90s, 15m, 1h; 0 = off)
       is killed with all its processes, exit 124. Time in the queue doesn't count.
+  run.sh prio add <who> (--until-merged <PR> | --for <dur>) --why <text>
+  run.sh prio drop <who> --why <text>
+  run.sh prio list
+      The --prio high allow list. add/drop need RUN_WHO=orchestrator or a terminal (a speed bump, not security).
   run.sh status [--json]
   run.sh top [--once]     live read-only view, q quits
   run.sh check            exit 0 if $RUN_GRANT names a live grant (the `guarded` wrapper asks this)
@@ -13,7 +17,7 @@ Settings are environment variables (or config.env beside this file), see README.
 
 Exit: the command's own code (128+signal if it was killed); 75 gave up waiting; 124 killed as hung; 2 bad request; 77 `check` found no grant.
 """
-import contextlib, fcntl, json, os, re, secrets, select, shutil, signal, subprocess, sys, termios, time, tty
+import contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, subprocess, sys, termios, time, tty
 from pathlib import Path
 
 def setting(name, default=""):
@@ -64,11 +68,18 @@ def read_ledger():
 
 
 @contextlib.contextmanager
-def ledger():
-    """The pruned ledger, locked; changes are saved on exit."""
+def locked():
+    """The ledger folder's one lock. Never nest it: a second flock in one process waits for itself."""
     DIR.mkdir(parents=True, exist_ok=True)
     with open(DIR / "ledger.lock", "a") as lock:  # Python opens close-on-exec: children never hold it
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def ledger():
+    """The pruned ledger, locked; changes are saved on exit."""
+    with locked():
         path = DIR / "ledger.json"
         d = read_ledger()
         yield d
@@ -271,13 +282,15 @@ def record_hang(entry, silent):
 def status(as_json):
     with ledger() as d:
         pass
+    entries, tampered = prio_list()
     now = time.time()
     size = POOL
     free = size - used(d)
     if as_json:
         q = d["queue"]
         at = shadow(d, q[0]["threads"], size, now) if head_note(d, size, now) else None
-        print(json.dumps({"free": free, "total": size, **d, "shadow": at, "outside": outside(d), "hung": recent_hangs(now)}))
+        print(json.dumps({"free": free, "total": size, **d, "shadow": at, "outside": outside(d), "hung": recent_hangs(now),
+                          "prio": {"tampered": tampered, "entries": entries}}))
         return
     print(f"threads free {free}/{size}; {len(d['grants'])} running, {len(d['queue'])} waiting")
     note = head_note(d, size, now)
@@ -293,7 +306,7 @@ def status(as_json):
         cmd = cmd if len(cmd) <= 70 else cmd[:67] + "..."
         prio = (" [merge]" if e["merge"] else "") + (" [high]" if e.get("high") else "") + (" [bf]" if e.get("bf") else "")
         print(clean(f"{state:7} {e['who']}{prio}  {e['threads']}t  pid {e['pids'][-1][0]}  {age(now - e['since'])}  {log}  {cmd}"))
-    for text, red in hung_rows(now) + outside_rows(outside(d)):
+    for text, red in prio_rows(entries, tampered, now) + hung_rows(now) + outside_rows(outside(d)):
         text = clean(text)[:150]
         print(red_text(text) if red and sys.stdout.isatty() else text)
 
@@ -381,6 +394,7 @@ def frame(prs, width, height):
     group = sum(g["threads"] for g in d["grants"] if GROUP and g["who"].lower().startswith(GROUP.lower()))
     load = " ".join(f"{x:.1f}" for x in os.getloadavg())
     rows = [(f"threads {used(d)}/{POOL} in use   load {load}" + (f"   {GROUP} {group}" if GROUP else ""), False),
+            *prio_rows(*prio_list(), now),
             (f"RUNNING ({len(d['grants'])})", False),
             (f"  {'who':16} {'t':>2} {'elapsed':>7} {'log':>9} {'hang':>6}  command", False)]
     for g in d["grants"]:
@@ -435,6 +449,165 @@ def top(once):
         print("\033[?25h\033[?1049l", end="", flush=True)
 
 
+# The --prio high allow list: state/prio-high (JSON), its sha256 in prio-high.sum, every change a line of prio-log.
+def put(path, text):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def stamp(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+def prio_save(entries):
+    text = json.dumps(entries, indent=1)
+    put(DIR / "prio-high", text)
+    put(DIR / "prio-high.sum", hashlib.sha256(text.encode()).hexdigest())
+
+
+def prio_log(action, e, why, by=None):
+    until = f"until #{e['pr']} merges" if e.get("pr") else f"until {stamp(e['until'])}" if e.get("until") else "-"
+    by = by or os.environ.get("RUN_WHO") or "tty"
+    with open(DIR / "prio-log", "a") as f:
+        f.write(clean(f"{stamp(time.time())}  {action}  {e['who']}  {until}  by {by}  {why}") + "\n")
+
+
+def prio_stored():
+    """(entries as saved, tampered). Call under the lock."""
+    path, digest = DIR / "prio-high", DIR / "prio-high.sum"
+    try:
+        raw = path.read_bytes() if path.exists() else None
+        if raw is None and not digest.exists():
+            return [], False
+        if not digest.exists():
+            return [], True
+        if raw is None or hashlib.sha256(raw).hexdigest() != digest.read_text().strip():
+            return [], True
+        return json.loads(raw), False
+    except (OSError, ValueError):
+        return [], True
+
+
+def ask_gh(pr):
+    """The PR's state from gh ('OPEN', 'MERGED', 'CLOSED'), or 'gh?'; remembered in prio-gh.json."""
+    try:
+        if not REPO:
+            raise ValueError("RUN_REPO is not set")
+        out = subprocess.run(["gh", "pr", "view", str(pr), "-R", REPO, "--json", "state"],
+                             capture_output=True, text=True, timeout=10, check=True, stdin=subprocess.DEVNULL).stdout
+        state = json.loads(out)["state"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        state = "gh?"  # the entry stays: gh never takes high away by failing
+    cache = DIR / "prio-gh.json"
+    try:
+        seen = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    seen[str(pr)] = (time.time(), state)
+    DIR.mkdir(parents=True, exist_ok=True)
+    put(cache, json.dumps(seen))
+    return state
+
+
+def pr_state(pr):
+    """gh is asked at most once a minute per PR, whoever asks."""
+    try:
+        at, state = json.loads((DIR / "prio-gh.json").read_text())[str(pr)]
+    except (OSError, ValueError, KeyError):
+        at = 0
+    return state if time.time() - at < 60 else ask_gh(pr)
+
+
+def prio_expire(e, state):
+    """Take an entry whose PR is no longer open off the list, logged once."""
+    with locked():
+        entries, tampered = prio_stored()
+        if not tampered and e in entries:
+            prio_log("expired", e, f"PR is {state}", by="gh")
+            prio_save([x for x in entries if x != e])
+
+
+def prio_list():
+    """(entries in force now, tampered). Ended ones are left out, tampered means nobody."""
+    with locked():
+        entries, tampered = prio_stored()
+    live = []
+    for e in entries:  # outside the lock: gh may take seconds
+        if e["pr"]:
+            state = pr_state(e["pr"])
+            if state in ("OPEN", "gh?"):
+                live.append(dict(e, gh=state == "OPEN"))
+            else:
+                prio_expire(e, state)
+        elif e["until"] > time.time():
+            live.append(e)
+    return live, tampered
+
+
+def prio_rows(entries, tampered, now):
+    rows = [("PRIO LIST TAMPERED: nobody is high until the next prio add/drop", True)] if tampered else []
+    for e in entries:
+        until = (f"until #{e['pr']} merges" + ("" if e["gh"] else "  gh?") if e["pr"]
+                 else f"until {stamp(e['until'])} ({age(e['until'] - now)} left)")
+        rows.append((f"high: {e['who']}  {until}", False))
+    try:
+        rows.append(("last: " + (DIR / "prio-log").read_text().splitlines()[-1], False))
+    except (OSError, IndexError):
+        pass
+    return rows
+
+
+def prio(argv):
+    usage = "use: prio list | prio add <who> (--until-merged <PR> | --for <dur>) --why <text> | prio drop <who> --why <text>"
+    if argv == ["list"]:
+        entries, tampered = prio_list()
+        for text, red in prio_rows(entries, tampered, time.time()) or [("nobody", False)]:
+            print(red_text(clean(text)) if red and sys.stdout.isatty() else clean(text))
+        return
+    if len(argv) < 2 or argv[0] not in ("add", "drop") or len(argv) % 2:
+        die(usage)
+    action, who, rest = argv[0], argv[1], argv[2:]
+    o = dict(zip(rest[::2], rest[1::2]))
+    allowed = {"--why", "--until-merged", "--for"} if action == "add" else {"--why"}
+    why = o.get("--why", "").strip()
+    if len(o) != len(rest) // 2 or not set(o) <= allowed or not why or who.startswith("-") or who != clean(who).strip():
+        die(usage)
+    # a speed bump, not security: every chat is the same Unix user and could set this or edit the files
+    if os.environ.get("RUN_WHO") != "orchestrator" and not sys.stdin.isatty():
+        die("only the orchestrator (RUN_WHO=orchestrator) or the user in a terminal may change the prio list")
+    e = {"who": who, "until": None, "pr": None}
+    if action == "add":
+        if ("--until-merged" in o) == ("--for" in o):
+            die("prio add needs exactly one of --until-merged <PR> and --for <dur>")
+        if "--for" in o:
+            span = duration(o["--for"])
+            if not span:
+                die(f"--for takes a time like 90s, 15m or 12h, not {o['--for']!r}")
+            e["until"] = time.time() + span
+        else:
+            if not (o["--until-merged"].isdecimal() and int(o["--until-merged"])):
+                die(f"--until-merged takes a PR number, not {o['--until-merged']!r}")
+            e["pr"] = int(o["--until-merged"])
+            if not REPO:
+                die("--until-merged needs RUN_REPO=owner/name; or use --for <dur>")
+            state = ask_gh(e["pr"])  # asked now, so a mistyped number never lingers
+            if state == "gh?":
+                die(f"gh unreachable; use --for <dur> (or there is no PR #{e['pr']})")
+            if state != "OPEN":
+                die(f"PR #{e['pr']} is {state}, not OPEN")
+    with locked():
+        entries, tampered = prio_stored()  # tampered: starts from empty, and the save below heals it
+        kept = [x for x in entries if x["who"] != who and (x["pr"] or x["until"] > time.time())]
+        if action == "add":
+            kept.append(e)
+        elif not tampered and all(x["who"] != who for x in entries):
+            die(f"{who!r} is not on the prio list")
+        prio_log(action, e, why)  # first: a change is never saved without its line
+        prio_save(kept)
+    print(f"prio {action} {who}: done" + (" (the tampered list was replaced)" if tampered else ""))
+
+
 def parse(argv):
     o = {"threads": None, "who": None, "log": None, "hang": None, "prio": None}
     while argv and argv[0] != "--":
@@ -450,6 +623,11 @@ def parse(argv):
         die(f"--threads must be 1..{size} or all, got {o['threads']}")
     if o["prio"] not in (None, "merge", "high"):
         die("--prio takes only 'merge' or 'high'")
+    if o["prio"] == "high":
+        entries, tampered = prio_list()
+        if all(e["who"] != o["who"] for e in entries):
+            why = "the list is TAMPERED, so nobody is" if tampered else "see run.sh prio list"
+            die(f"--prio high is not allowed for --who {o['who']!r}: not on the prio list ({why})")
     hang = duration(o["hang"] or (HANG if o["log"] else "0"))
     if hang is None:
         die(f"--hang takes 0, or a time like 90s, 15m or 1h, not {o['hang']!r}")
@@ -565,6 +743,8 @@ def main(argv):
         with ledger() as d:
             ok = live_grant(d) is not None
         sys.exit(0 if ok else 77)
+    elif argv[:1] == ["prio"]:
+        prio(argv[1:])
     else:
         run(argv)
 

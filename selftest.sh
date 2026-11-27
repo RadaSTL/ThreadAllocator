@@ -6,7 +6,7 @@ H=$(dirname "$(readlink -f "$0")"); R=$H/run.sh
 T=$(mktemp -d "${TMPDIR:-/tmp}/runner-selftest.XXXXXX")
 export RUN_DIR=$T/ledger RUN_POOL=12 RUN_GROUP=team RUN_REPO=example/example
 export RUN_SCRIPT_DIRS=/watched/ RUN_USER_DIR=$T/mine RUN_WRAPPED=$T/bin2/toolbin
-unset RUN_GRANT RUN_THREADS JOBS LP_NUM_THREADS RUN_WAIT_MAX
+unset RUN_WHO RUN_GRANT RUN_THREADS JOBS LP_NUM_THREADS RUN_WAIT_MAX
 KIDS=()
 cleanup() { for p in "${KIDS[@]}"; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
@@ -49,6 +49,14 @@ ok "merge runs jump the queue, FIFO among themselves" '[ "$(tr "\n" " " < $T/ord
 
 echo "== --prio high"
 : > "$T/order"
+mkdir -p "$RUN_DIR"; rm -f "$RUN_DIR"/prio-*
+orc() { RUN_WHO=orchestrator "$R" prio "$@" > "$T/prio.out" 2>&1; }
+refused() { "$R" --threads 1 --who "$1" --prio high -- touch "$T/ran" 2>"$T/refused"; [ $? = 2 ] && [ ! -e "$T/ran" ] && grep -q "not allowed for --who '$1'" "$T/refused"; }
+ok "high refused with no prio-high file" 'refused H1'
+ok "prio list starts empty" '[ "$("$R" prio list)" = nobody ]'
+ok "add two" 'orc add H1 --for 1h --why "first one" && orc add H2 --for 90m --why second'
+ok "high refused for a who not listed, a part of a listed one included" 'refused N && refused H && refused H12'
+ok "high allowed for a listed who" '"$R" --threads 1 --who H2 --prio high -- true 2>/dev/null'
 bg --threads $P --who hold -- sleep 5; until_q 'd["free"]' 0
 i=0
 for j in N: H1:high M1:merge H2:high M2:merge; do
@@ -60,6 +68,61 @@ ok "high marked in status, top and json" '[ "$(grep -cE "^wait#. +H. \[high\]" "
 drain
 ok "merge, then high, then normal, FIFO in each" '[ "$(tr "\n" " " < $T/order)" = "M1 M2 H1 H2 N " ]'
 "$R" --threads 1 --who x --prio urgent -- true 2>/dev/null; ok "unknown --prio refused" '[ $? = 2 ]'
+
+echo "== prio list commands"
+sum_ok() { [ "$(sha256sum < "$RUN_DIR/prio-high" | cut -d' ' -f1)" = "$(cat "$RUN_DIR/prio-high.sum")" ]; }
+high() { "$R" --threads 1 --who "$1" --prio high -- true 2>"$T/refused"; }
+"$R" prio list > "$T/list"; "$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "list, status and top show entries, expiry and the last log line" 'for f in list status top; do grep -qE "^high: H1  until [0-9-]{10} [0-9:]{5} \((59|60)m" "$T/$f" && grep -qE "^high: H2  " "$T/$f" && grep -qE "^last: .*  add  H2  until .*  by orchestrator  second$" "$T/$f" || exit 1; done'
+ok "one log line per change, sum matches" '[ "$(wc -l < "$RUN_DIR/prio-log")" = 2 ] && sum_ok'
+ok "add again replaces" 'orc add H1 --for 2h --why longer && [ "$("$R" prio list | grep -c "^high: H1 ")" = 1 ]'
+ok "drop" 'orc drop H1 --why done && ! high H1 && high H2 && grep -q "  drop  H1  .*  done$" "$RUN_DIR/prio-log" && sum_ok'
+cp "$RUN_DIR/prio-high" "$T/before"; n=$(wc -l < "$RUN_DIR/prio-log")
+deny() { "$@" </dev/null >/dev/null 2>&1; [ $? = 2 ]; }
+ok "add and drop refused without RUN_WHO=orchestrator and a tty" 'deny env -u RUN_WHO "$R" prio add me --for 1h --why x && deny env RUN_WHO=dev "$R" prio add me --for 1h --why x && deny env -u RUN_WHO "$R" prio drop H2 --why x'
+ok "bad requests refused" 'for a in "add me --why x" "add me --for 1h" "add me --for 0 --why x" "add me --for 1d --why x" "add me --until-merged x --why x" "add me --for 1h --until-merged 3 --why x" "drop nobody --why x" "drop H2" "frob"; do deny env RUN_WHO=orchestrator "$R" prio $a || { echo "  accepted: $a"; exit 1; }; done'
+ok "refused changes leave list and log alone" 'cmp -s "$T/before" "$RUN_DIR/prio-high" && [ "$(wc -l < "$RUN_DIR/prio-log")" = "$n" ]'
+ok "allowed from a terminal without RUN_WHO, logged as tty" 'env -u RUN_WHO script -qec "$R prio add term --for 1h --why typed" /dev/null >/dev/null && grep -q "  add  term  .*  by tty  typed$" "$RUN_DIR/prio-log"'
+orc add brief --for 0.5s --why short; sleep 0.7
+ok "an expired --for entry drops itself" '! high brief && ! "$R" prio list | grep -q "^high: brief"'
+ok "the next change prunes it" 'orc drop term --why x && ! grep -q brief "$RUN_DIR/prio-high"'
+mkdir -p "$T/ghbin"
+ghstub() { rm -f "$RUN_DIR/prio-gh.json"; printf '#!/bin/sh\necho "$*" >> %s/gh.prio\n%s\n' "$T" "$1" > "$T/ghbin/gh"; chmod +x "$T/ghbin/gh"; }
+OLDPATH=$PATH; PATH=$T/ghbin:$PATH
+export RUN_REPO=
+ok "--until-merged refused without RUN_REPO" 'orc add merger --until-merged 41 --why x; [ $? = 2 ] && grep -q "needs RUN_REPO" "$T/prio.out"'
+export RUN_REPO=example/example
+state() { ghstub "echo '{\"state\":\"$1\"}'"; }
+add41() { orc add merger --until-merged 41 --why "until its PR is in"; }
+refused41() { cp "$RUN_DIR/prio-high" "$T/before"; add41; [ $? = 2 ] && grep -q "$1" "$T/prio.out" && cmp -s "$T/before" "$RUN_DIR/prio-high"; }
+state MERGED; ok "add refused for a merged PR" 'refused41 "PR #41 is MERGED, not OPEN"'
+state CLOSED; ok "add refused for a closed PR" 'refused41 "PR #41 is CLOSED"'
+ghstub "exit 1"; ok "add refused when gh fails" 'refused41 "gh unreachable; use --for <dur>"'
+state OPEN; : > "$T/gh.prio"
+ok "open PR: added and high, gh asked once a minute" 'add41 && high merger && high merger && "$R" prio list | grep -qx "high: merger  until #41 merges" && [ "$(wc -l < "$T/gh.prio")" = 1 ] && grep -q "^pr view 41 -R .* --json state$" "$T/gh.prio"'
+ghstub "exit 1"
+ok "failing gh: entry kept, marked gh?" 'high merger && "$R" prio list | grep -qx "high: merger  until #41 merges  gh?"'
+for s in MERGED CLOSED; do
+  state OPEN; add41; n=$(grep -c "  expired  " "$RUN_DIR/prio-log"); state $s
+  ok "$s PR: entry ends, off the list file, logged expired once" '! high merger && ! high merger && ! "$R" prio list | grep -q "^high: merger" && ! grep -q merger "$RUN_DIR/prio-high" && sum_ok && [ "$(grep -c "  expired  " "$RUN_DIR/prio-log")" = $((n + 1)) ] && grep -q "  expired  merger  until #41 merges  by gh  PR is $s$" "$RUN_DIR/prio-log"'
+  state OPEN; ok "after $s it stays gone" '! high merger'
+done
+state CLOSED; "$R" prio list >/dev/null; state OPEN
+ok "a stale answer does not end a fresh add" 'printf "{\"41\": [%s, \"CLOSED\"]}" "$(date +%s)" > "$RUN_DIR/prio-gh.json" && add41 && high merger'
+orc drop merger --why x
+PATH=$OLDPATH
+echo ' ' >> "$RUN_DIR/prio-high"
+"$R" status > "$T/status"; "$R" top --once > "$T/top" 2>/dev/null
+ok "hand edit: nobody high, status names it, top red" '! high H2 && grep -q TAMPERED "$T/refused" && grep -q "^PRIO LIST TAMPERED" "$T/status" && grep -q "31mPRIO LIST TAMPERED" "$T/top" && [ "$(q "d[\"prio\"]")" = "{'"'"'tampered'"'"': True, '"'"'entries'"'"': []}" ]'
+ok "prio add heals it, old entries gone" 'orc add H3 --for 1h --why heal && sum_ok && high H3 && ! high H2 && ! "$R" status | grep -q TAMPERED'
+rm "$RUN_DIR/prio-high.sum"
+ok "a removed sum is tampering, not a second migration" '! high H3 && "$R" prio list | grep -q TAMPERED'
+ok "drop heals too" 'orc drop H3 --why x && sum_ok && [ "$("$R" prio list | head -1 | cut -c1-5)" = "last:" ]'
+rm "$RUN_DIR/prio-high"
+ok "a removed list is tampering" '"$R" prio list | grep -q TAMPERED'
+rm -f "$RUN_DIR"/prio-*; printf 'H1\n' > "$RUN_DIR/prio-high"
+ok "a hand-written list with no sum is tampered, never adopted" '! high H1 && "$R" prio list | grep -q TAMPERED'
+rm -f "$RUN_DIR"/prio-*
 
 echo "== dead pids"
 bg --threads 12 --who doomed -- sleep 30; sup=$!

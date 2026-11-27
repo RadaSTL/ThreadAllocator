@@ -7,6 +7,7 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
     ./run.sh --threads 4 --who build-1 --log build.log -- make test > build.log 2>&1
     ./run.sh --threads all --who release --prio merge -- ./release.sh   # the whole pool, front of the queue
     ./run.sh --threads 2 --who urgent --prio high -- timeout 600 ./check.sh   # behind merges, ahead of the rest
+    ./run.sh prio add|drop|list                                         # who may use --prio high (below)
     ./run.sh status [--json]
     ./run.sh top                                                        # live view, q quits
 
@@ -27,6 +28,7 @@ tool and a JSON ledger behind `flock`. Linux only (it reads `/proc`), Python 3.9
 ## Who starts next
 
 First come, first served within three groups: `--prio merge`, then `--prio high` (shown `[high]`), then the rest.
+`--prio high` is refused (exit 2) unless the `--who` is on the prio list (below).
 While the first waiter doesn't fit, a later one may start early ("backfill", marked `[bf]`) only if it fits the free
 threads **and** its time limit ends it before the first waiter could start anyway. The limit is read from a command
 that starts with `timeout [-k K] N` (or `nice -n X timeout …`):
@@ -40,6 +42,23 @@ that starts with `timeout [-k K] N` (or `nice -n X timeout …`):
 
 A job killed as hung is listed in `status` and `top` for 10 minutes; `hung.json` in the ledger folder keeps the
 last 10 for a day.
+
+## The prio list
+
+    ./run.sh prio add <who> --until-merged <PR> --why "<text>"      # or --for 90m, 12h
+    ./run.sh prio drop <who> --why "<text>"
+    ./run.sh prio list
+
+- Only a caller with `RUN_WHO=orchestrator` (whoever coordinates the queue) or someone at a terminal may `add` or
+  `drop`. This is a speed bump, **not security**: processes of one Unix user can set that variable or write the files.
+- Every entry ends: after `--for`, or once the PR is no longer open (merged or closed; logged `expired`). `gh` is
+  asked at most once a minute; while it fails the entry stays, shown `gh?`. `--until-merged` needs `RUN_REPO`, and
+  `add` is refused unless `gh` says the PR is open right then.
+- Each change is a line of `prio-log` in the ledger folder. `prio-high.sum` holds the list's sha256: a list edited by
+  hand counts as empty ("PRIO LIST TAMPERED" in `status` and `top`) until the next `add` or `drop`, which starts it
+  afresh.
+- Known limit: the list is checked when a job joins the queue. A queued job keeps its high place after its name is
+  dropped or its entry ends.
 
 ## Settings
 
@@ -55,7 +74,7 @@ must use the same `RUN_POOL` and `RUN_DIR`.
 | `RUN_USER_DIR` | none | copies running under this folder are shown as your own, not as bypasses |
 | `RUN_SCRIPT_DIRS` | none | regex; Python scripts with a matching path are listed too when they run without a grant |
 | `RUN_GROUP` | none | `top` also sums the threads of jobs whose `--who` starts with this |
-| `RUN_REPO` | none | `owner/name`; `top` lists its open pull requests through `gh` |
+| `RUN_REPO` | none | `owner/name`; `top` lists its open pull requests through `gh`, and `prio add --until-merged` asks about them |
 
 ## Limits
 
